@@ -2,6 +2,7 @@ import express from "express";
 import {
   createProject,
   deleteproject,
+  getmemberProject,
   getmyproject,
   getProjectId,
   getProjects,
@@ -18,5 +19,6 @@ router.post("/", verifyToken, authorizeRoles("admin", "manager"), createProject)
 router.patch("/:id", verifyToken, authorizeRoles("admin", "manager"), updateProject);
 router.delete("/:id", verifyToken, authorizeRoles("admin"), deleteproject);
 router.get("/mine",verifyToken,getmyproject)
+router.get("/me/projects",verifyToken,getmemberProject)
 
 export default router;

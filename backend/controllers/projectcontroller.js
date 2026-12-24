@@ -230,3 +230,9 @@ export const getmyproject= async (req, res,next) => {
     return res.status(500).json({ message: "Failed to load assigned projects" });
   }
 }
+
+export const getmemberProject=async (req, res) => {
+  const projects = await Project.find({ memberId: req.user.id }); // scope to current user
+  res.json({ projects });
+}
+

@@ -427,9 +427,15 @@ export const getmytask= async (req, res) => {
             ],
           };
 
-    const tasks = await Task.find(taskFilter).sort({ createdAt: -1 });
+    const tasks = await Tasks.find(taskFilter).sort({ createdAt: -1 });
     return res.json({ tasks });
   } catch (err) {
     return res.status(500).json({ message: "Failed to load assigned tasks" });
   }
+}
+
+
+export const getmemberTask= async (req, res) => {
+  const tasks = await Tasks.find({ assigneeId: req.user.id }); // scope to current user
+  res.json({ tasks });
 }
