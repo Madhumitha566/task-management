@@ -60,4 +60,4 @@ router.patch("/:id/role", verifyToken, authorizeRoles("admin"), updateUserRole);
 router.delete("/:id", verifyToken, authorizeRoles("admin"), deleteUser);
 router.put("/change-password", verifyToken, changePassword);
 
-export default router;
+export default router;  

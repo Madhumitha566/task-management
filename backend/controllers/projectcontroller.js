@@ -198,3 +198,35 @@ export const deleteproject = async (req, res, next) => {
     next(err);
   }
 };
+
+
+// GET /api/projects/mine (or inside GET /api/projects when role === 'manager')
+export const getmyproject= async (req, res,next) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const email = (req.user.email || "").toLowerCase();
+
+    const filter =
+      req.user.role === "admin"
+        ? {}
+        : {
+            $or: [
+              { ProjectLead: userId },
+              { managerId: userId },
+              { managers: userId },
+              { TeamMember: userId },
+              ...(email
+                ? [
+                    { ProjectLeadEmail: email },
+                    { "ProjectLead.email": email },
+                  ]
+                : []),
+            ],
+          };
+
+    const projects = await Project.find(filter).sort({ createdAt: -1 });
+    return res.json({ projects });
+  } catch (err) {
+    return res.status(500).json({ message: "Failed to load assigned projects" });
+  }
+}

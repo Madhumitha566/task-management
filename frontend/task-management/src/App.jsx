@@ -14,6 +14,11 @@ import ProjectDetails from './Admin/ProjectDetails';
 import AdminCalendar from './Admin/AdminCalender';
 import AdminSettings from './Admin/AdminSettings';
 import AdminTasks from './Admin/AdminTasks';
+import DashboardManager from './Manager/DashboardManager';
+import ProjectManager from './Manager/ProjectManger'
+import TeamManager from './Manager/TeamManager';
+import Mytasks from './Manager/Mytasks';
+import MyProject from './Manager/MyProject';
 
 const ROLE_HOME = {
   admin: '/admin',
@@ -112,7 +117,12 @@ function App() {
                 <Manager />
               </ProtectedRoute>
             }
-          />
+          >
+            <Route index element={<DashboardManager />} />
+            <Route path="projects" element={<ProjectManager/>} />
+            <Route path="Team" element={<TeamManager/>}/>
+            <Route path="my-project" element={<MyProject/>}/>
+          </Route>
           <Route
             path="/member"
             element={
@@ -120,7 +130,9 @@ function App() {
                 <Member />
               </ProtectedRoute>
             }
-          />
+          >
+
+          </Route>
 
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>

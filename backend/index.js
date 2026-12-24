@@ -19,7 +19,7 @@ app.use(express.json())
 
 app.use('/api/auth',UserRouter) 
 app.use('/api/projects',ProjectRouter)
-app.use("/api/projects/:ProjectId/tasks",ProjectTaskRouter);
+app.use('/api/projects/:ProjectId/tasks',ProjectTaskRouter);
 app.use('/api/tasks',TasksRouter)
 
 

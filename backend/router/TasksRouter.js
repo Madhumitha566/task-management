@@ -1,16 +1,16 @@
 import express from "express"
-import {createTasks, deleteTask, getTaskById, getTasks, updateTask,getTaskHistory,getTaskStats} from "../controllers/taskscontroller.js"
+import {createTasks, deleteTask, getTaskById, getTasks, updateTask,getTaskHistory,getTaskStats, getmytask} from "../controllers/taskscontroller.js"
 import {verifyToken } from '../middleware/Auth.js'
 const router=express.Router({ mergeParams: true })
 
-
+router.get("/history", verifyToken, getTaskHistory);
+router.get("/stats", verifyToken, getTaskStats);
 router.post('/',createTasks)
-router.get('/',verifyToken,getTasks)
-router.get('/:id',verifyToken,getTaskById)
+router.get('/',getTasks)
+router.get('/:id',getTaskById)
 router.patch('/:id',updateTask)
 router.delete('/:id',deleteTask)
-router.get("/history", getTaskHistory);
-router.get("/stats",verifyToken, getTaskStats);
+router.get("/mine", verifyToken,getmytask)
 
 
 export default router 

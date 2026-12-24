@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Link, useLocation, useNavigate } from "react-router-dom";
 import {
   LayoutGrid,
@@ -86,14 +86,29 @@ const getLatestHistoryEntry = (history) => {
     })[0];
 };
 
+const cleanToken = (raw) => {
+  if (!raw) return "";
+  const trimmed = String(raw).trim().replace(/^"+|"+$/g, "");
+  if (!trimmed || trimmed === "undefined" || trimmed === "null") return "";
+  return trimmed.startsWith("Bearer ") ? trimmed.slice(7).trim() : trimmed;
+};
+
 const getAuthToken = () => {
-  const raw =
-    localStorage.getItem("token") || sessionStorage.getItem("token") || "";
-  return raw && raw !== "undefined" && raw !== "null" ? raw : "";
+  const candidates = [
+    localStorage.getItem("token"),
+    localStorage.getItem("accessToken"),
+    sessionStorage.getItem("token"),
+    sessionStorage.getItem("accessToken"),
+  ];
+  for (const raw of candidates) {
+    const token = cleanToken(raw);
+    if (token) return token;
+  }
+  return "";
 };
 
 const Sidebar = ({
-  workspaceName = "Spotify Inc",
+  workspaceName = "my work",
   workspaceCount = 2,
   workspaceId = "",
   projectId = "",
@@ -105,12 +120,13 @@ const Sidebar = ({
 }) => {
   const { pathname } = useLocation();
   const navigate = useNavigate();
+  const disabledStatsRef = useRef(new Set());
+
   const [mobileOpen, setMobileOpen] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(true);
   const [projectsOpen, setProjectsOpen] = useState(true);
   const [expandedProjects, setExpandedProjects] = useState({});
   const [fetchedTasks, setFetchedTasks] = useState([]);
-  const [statsDisabled, setStatsDisabled] = useState(false);
   const [taskStats, setTaskStats] = useState({
     counts: { total: 0, inProgress: 0, overdue: 0, done: 0 },
     tasksDetails: [],
@@ -128,14 +144,25 @@ const Sidebar = ({
   const workspaceInitial = workspaceName?.trim()?.[0]?.toUpperCase() || "S";
   const hasExternalTasks = taskHistory.length > 0 || myTasks.length > 0;
 
-  const effectiveTasks =
-    myTasks.length > 0
-      ? myTasks
-      : fetchedTasks.length > 0
-      ? fetchedTasks
-      : taskStats.tasksDetails.length > 0
-      ? taskStats.tasksDetails
-      : taskHistory;
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setMobileOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileOpen]);
+
+  const effectiveTasks = useMemo(() => {
+    if (myTasks.length > 0) return myTasks;
+    if (fetchedTasks.length > 0) return fetchedTasks;
+    if (taskStats.tasksDetails.length > 0) return taskStats.tasksDetails;
+    return taskHistory;
+  }, [myTasks, fetchedTasks, taskStats.tasksDetails, taskHistory]);
 
   const displayTaskCount =
     myTasks.length > 0
@@ -145,389 +172,292 @@ const Sidebar = ({
         fetchedTasks.length ||
         taskHistory.length;
 
-  // Fetch tasks only when parent provides neither taskHistory nor myTasks
+  const latestHistory = useMemo(
+    () => getLatestHistoryEntry(taskHistory),
+    [taskHistory]
+  );
+
   useEffect(() => {
     if (hasExternalTasks) return;
 
-    const controller = new AbortController();
-
-    const loadTasks = async () => {
-      const url = `${API_BASE}/tasks`;
-      try {
-        const token = getAuthToken();
-        const res = await fetch(url, {
-          signal: controller.signal,
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
-        if (!res.ok) return;
-        const data = await parseJsonResponse(res, url);
-        if (controller.signal.aborted) return;
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray(data?.tasks)
-          ? data.tasks
-          : [];
-        setFetchedTasks(list);
-      } catch (err) {
-        if (err?.name !== "AbortError") {
-          // Ignore background sidebar fetch errors
-        }
-      }
-    };
-
-    loadTasks();
-    return () => controller.abort();
-  }, [hasExternalTasks]);
-
-  // Fetch task stats once on mount (or when workspace/project scope changes)
-  useEffect(() => {
     const token = getAuthToken();
-    if (!token || statsDisabled) return;
+    if (!token) return;
 
     const controller = new AbortController();
+    const headers = { Authorization: `Bearer ${token}` };
+    const statsKey = projectId || "__all__";
 
-    const fetchTaskStats = async () => {
-      const params = new URLSearchParams();
-      const resolvedWorkspaceId =
-        workspaceId || localStorage.getItem("workspaceId") || "";
-      if (resolvedWorkspaceId) params.set("workspaceId", resolvedWorkspaceId);
-      if (projectId) params.set("ProjectId", projectId);
-
-      const query = params.toString();
-      const url = `${API_BASE}/tasks/stats${query ? `?${query}` : ""}`;
-
+    const loadTasksAndStats = async () => {
       try {
-        const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${token}` },
+        const tasksUrl = projectId
+          ? `${API_BASE}/projects/${encodeURIComponent(projectId)}/tasks`
+          : `${API_BASE}/tasks`;
+        const tasksRes = await fetch(tasksUrl, {
+          headers,
           signal: controller.signal,
         });
-
-        if (res.status === 400 || res.status === 404) {
-          setStatsDisabled(true);
-          return;
+        if (tasksRes.ok) {
+          const tasksData = await parseJsonResponse(tasksRes, tasksUrl);
+          const list = Array.isArray(tasksData)
+            ? tasksData
+            : tasksData.tasks || [];
+          if (!controller.signal.aborted) {
+            setFetchedTasks(list);
+          }
         }
-        if (!res.ok) return;
+      } catch {
+        // Ignore abort/network errors
+      }
 
-        const data = await parseJsonResponse(res, url);
-        if (controller.signal.aborted || !data || typeof data !== "object") {
-          return;
-        }
-        setTaskStats({
-          counts: data.counts || {
-            total: 0,
-            inProgress: 0,
-            overdue: 0,
-            done: 0,
-          },
-          tasksDetails: Array.isArray(data.tasksDetails)
-            ? data.tasksDetails
-            : [],
-          inProgressTasks: Array.isArray(data.inProgressTasks)
-            ? data.inProgressTasks
-            : [],
-          overdueTasks: Array.isArray(data.overdueTasks)
-            ? data.overdueTasks
-            : [],
+      if (disabledStatsRef.current.has(statsKey)) return;
+
+      try {
+        const statsUrl = projectId
+          ? `${API_BASE}/tasks/stats?projectId=${encodeURIComponent(projectId)}`
+          : `${API_BASE}/tasks/stats`;
+        const statsRes = await fetch(statsUrl, {
+          headers,
+          signal: controller.signal,
         });
-      } catch (err) {
-        if (err?.name !== "AbortError") {
-          // Ignore background stats fetch errors
+        if (statsRes.status === 404 || statsRes.status === 400) {
+          disabledStatsRef.current.add(statsKey);
+          return;
         }
+        if (statsRes.ok) {
+          const statsData = await parseJsonResponse(statsRes, statsUrl);
+          if (!controller.signal.aborted) {
+            setTaskStats({
+              counts: statsData.counts || {
+                total: 0,
+                inProgress: 0,
+                overdue: 0,
+                done: 0,
+              },
+              tasksDetails: statsData.tasksDetails || [],
+              inProgressTasks: statsData.inProgressTasks || [],
+              overdueTasks: statsData.overdueTasks || [],
+            });
+          }
+        }
+      } catch {
+        // Ignore abort/network errors
       }
     };
 
-    fetchTaskStats();
+    loadTasksAndStats();
     return () => controller.abort();
-  }, [workspaceId, projectId, statsDisabled]);
+  }, [hasExternalTasks, projectId]);
 
-  // Reset stats lock when project/workspace scope changes
-  useEffect(() => {
-    setStatsDisabled(false);
-  }, [workspaceId, projectId]);
-
-  // Auto-expand the project whose route is currently active
-  useEffect(() => {
-    const match = pathname.match(/\/admin\/projects\/([^/]+)/);
-    if (match?.[1] && match[1] !== "projects") {
-      setProjectsOpen(true);
-      setExpandedProjects((prev) => ({ ...prev, [match[1]]: true }));
-    }
-  }, [pathname]);
-
-  // Close drawer on route change
-  useEffect(() => {
-    setMobileOpen(false);
-  }, [pathname]);
-
-  // Lock body scroll & handle Escape key when mobile drawer is open
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-
-    const onKeyDown = (e) => {
-      if (e.key === "Escape") setMobileOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [mobileOpen]);
-
-  const toggleProjectArrow = (e, projectId) => {
-    e.stopPropagation();
-    setExpandedProjects((prev) => ({
-      ...prev,
-      [projectId]: !prev[projectId],
-    }));
+  const toggleProjectExpand = (id) => {
+    setExpandedProjects((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const sidebarContent = (
-    <div className="w-64 h-full bg-white border-r border-slate-200 flex flex-col shrink-0">
-      {/* Workspace Selector */}
-      <div className="p-4 border-b border-slate-100 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          className="flex-1 min-w-0 flex items-center justify-between p-1.5 rounded-lg hover:bg-slate-50 transition-colors"
+  const sidebarBody = (
+    <div className="h-full flex flex-col bg-white border-r border-slate-200">
+      <div className="h-16 px-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <Link
+          to={workspaceId ? `/admin/workspaces/${workspaceId}` : "/admin"}
+          onClick={() => setMobileOpen(false)}
+          className="flex items-center gap-3 min-w-0"
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-8 h-8 rounded-full bg-emerald-500 flex items-center justify-center text-white font-bold text-sm shrink-0">
-              {workspaceInitial}
-            </div>
-            <div className="text-left truncate">
-              <p className="text-sm font-semibold text-slate-900 leading-tight truncate">
-                {workspaceName}
-              </p>
-              <p className="text-xs text-slate-500">
-                {workspaceCount}{" "}
-                {workspaceCount === 1 ? "workspace" : "workspaces"}
-              </p>
-            </div>
+          <div className="w-8 h-8 rounded-lg bg-slate-900 text-white text-xs font-bold flex items-center justify-center shrink-0">
+            {workspaceInitial}
           </div>
-          <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-        </button>
-
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-slate-900 truncate">
+              My work
+            </p>
+           
+          </div>
+        </Link>
         <button
           type="button"
           onClick={() => setMobileOpen(false)}
+          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
           aria-label="Close sidebar"
-          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Main Navigation */}
-      <nav className="p-3 space-y-1 overflow-y-auto flex-1">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          return (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              end={item.end}
-              onClick={() => setMobileOpen(false)}
-              className={({ isActive }) =>
-                `w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                  isActive
-                    ? "bg-slate-100 text-slate-900"
-                    : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-                }`
-              }
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
-            </NavLink>
-          );
-        })}
+      <div className="flex-1 overflow-y-auto overscroll-contain px-3 py-4 space-y-5">
+        <nav className="space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            return (
+              <NavLink
+                key={item.path}
+                to={item.path}
+                end={item.end}
+                onClick={() => setMobileOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                    isActive
+                      ? "bg-blue-50 text-blue-700"
+                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                  }`
+                }
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </NavLink>
+            );
+          })}
+        </nav>
 
         {/* My Tasks Section */}
-        <div className="pt-3 mt-2 border-t border-slate-100">
+        <div>
           <button
             type="button"
-            onClick={() => setTasksOpen((prev) => !prev)}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium text-slate-800 hover:bg-slate-50 transition-colors"
+            onClick={() => setTasksOpen((o) => !o)}
+            className="w-full flex items-center justify-between px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800"
           >
-            <div className="flex items-center gap-2.5">
-              <CheckSquare className="w-4 h-4 text-slate-600 shrink-0" />
-              <span className="font-semibold">My Tasks</span>
-              <span className="text-xs font-medium bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md">
-                {displayTaskCount}
-              </span>
-            </div>
-            <ChevronDown
-              className={`w-4 h-4 text-slate-500 transition-transform ${
-                tasksOpen ? "" : "-rotate-90"
-              }`}
-            />
+            <span className="flex items-center gap-1.5">
+              {tasksOpen ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+              My Tasks
+            </span>
+            <span className="bg-slate-100 text-slate-700 text-[11px] font-semibold px-1.5 py-0.5 rounded">
+              {displayTaskCount}
+            </span>
           </button>
 
           {tasksOpen && (
-            <div className="mt-1 px-2">
+            <div className="mt-1.5 space-y-1">
               {effectiveTasks.length === 0 ? (
-                <p className="px-4 py-1.5 text-xs text-slate-400">
+                <p className="px-3 py-2 text-xs text-slate-400">
                   No tasks assigned
                 </p>
               ) : (
-                <ul className="space-y-1">
-                  {effectiveTasks.map((task, idx) => {
-                    const rawId = extractId(task?._id ?? task?.id);
-                    const taskKey = rawId || `task-${idx}`;
-                    const title =
-                      task?.TaskTitle ?? task?.title ?? "Untitled Task";
-                    const { label, dot } = normalizeTaskStatus(
-                      task?.Status ?? task?.status
-                    );
-                    const taskProjectId = extractId(
-                      task?.ProjectId ?? task?.projectId
-                    );
-                    const targetPath = taskProjectId
-                      ? `/admin/projects/${taskProjectId}/tasks`
-                      : null;
+                effectiveTasks.slice(0, 6).map((task, idx) => {
+                  const tid = extractId(task?._id ?? task?.id) || `task-${idx}`;
+                  const pid = extractId(task?.ProjectId ?? task?.projectId);
+                  const statusMeta = normalizeTaskStatus(
+                    task?.Status ?? task?.status
+                  );
+                  return (
+                    <button
+                      key={tid}
+                      type="button"
+                      onClick={() => {
+                        setMobileOpen(false);
+                        if (onSelectTask) {
+                          onSelectTask(task);
+                        } else if (pid) {
+                          navigate(`/admin/projects/${pid}/tasks`);
+                        }
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 rounded-lg text-left text-xs text-slate-700 hover:bg-slate-100"
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${statusMeta.dot}`}
+                      />
+                      <span className="truncate flex-1">
+                        {task?.TaskTitle ?? task?.title ?? "Untitled Task"}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
 
-                    const hasHistoryField = Array.isArray(task?.history);
-                    const latestHistory = getLatestHistoryEntry(task?.history);
-
-                    const statusText = hasHistoryField
-                      ? task.history.length === 0
-                        ? "no assign yet"
-                        : String(
-                            latestHistory?.action ||
-                              latestHistory?.type ||
-                              label
-                          ).toLowerCase()
-                      : label;
-
-                    return (
-                      <li key={taskKey}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (typeof onSelectTask === "function") {
-                              onSelectTask(task);
-                            } else if (targetPath) {
-                              navigate(targetPath);
-                            }
-                            setMobileOpen(false);
-                          }}
-                          className="w-full flex items-start gap-3 px-3 py-2 rounded-lg text-left hover:bg-slate-50 transition-colors"
-                        >
-                          <span
-                            className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${dot}`}
-                          />
-                          <div className="min-w-0 leading-tight">
-                            <p className="text-[13px] font-medium text-slate-800 truncate">
-                              {title}
-                            </p>
-                            <p className="text-xs text-slate-500 mt-0.5 truncate">
-                              {statusText}
-                            </p>
-                          </div>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+              {latestHistory && (
+                <div className="mx-2 mt-2 rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-2 text-[11px] text-slate-500">
+                  <div className="flex items-center gap-1 font-medium text-slate-700">
+                    <CheckSquare className="w-3 h-3 text-blue-600 shrink-0" />
+                    <span className="truncate">
+                      {latestHistory.action ||
+                        latestHistory.TaskTitle ||
+                        "Recent update"}
+                    </span>
+                  </div>
+                </div>
               )}
             </div>
           )}
         </div>
 
-        {/* Projects Section */}
-        <div className="pt-3 mt-2">
-          <div className="flex items-center justify-between px-3 py-2 rounded-lg hover:bg-slate-50 transition-colors">
-            <button
-              type="button"
-              onClick={() => setProjectsOpen((prev) => !prev)}
-              className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-slate-500 uppercase"
-            >
-              <ChevronRight
-                className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
-                  projectsOpen ? "rotate-90" : ""
-                }`}
-              />
-              <span>Projects</span>
-            </button>
+        {/* Projects Tree */}
+        <div>
+          <button
+            type="button"
+            onClick={() => setProjectsOpen((o) => !o)}
+            className="w-full flex items-center justify-between px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800"
+          >
+            <span className="flex items-center gap-1.5">
+              {projectsOpen ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+              Projects
+            </span>
             <Link
               to="/admin/projects"
-              onClick={() => setMobileOpen(false)}
-              title="View all projects"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMobileOpen(false);
+              }}
               className="text-slate-400 hover:text-slate-700"
+              aria-label="Open all projects"
             >
               <ArrowUpRight className="w-3.5 h-3.5" />
             </Link>
-          </div>
+          </button>
 
           {projectsOpen && (
-            <div className="mt-1 space-y-1 px-1.5">
+            <div className="mt-1.5 space-y-1">
               {projects.length === 0 ? (
-                <p className="px-2.5 py-1.5 text-xs text-slate-400">
+                <p className="px-3 py-2 text-xs text-slate-400">
                   No projects yet
                 </p>
               ) : (
-                projects.map((project, idx) => {
-                  const projId = extractId(project?._id ?? project?.id);
-                  const projectKey = projId || `project-${idx}`;
-                  const projectTitle =
-                    project?.name ??
-                    project?.ProjectName ??
-                    "Untitled Project";
-                  const projectStatus =
-                    project?.status ?? project?.Status ?? "active";
-                  const dashboardPath = projId
-                    ? `/admin/projects/${projId}`
-                    : null;
-                  const isExpanded = !!expandedProjects[projectKey];
-                  const isDashboardActive =
-                    dashboardPath && pathname === dashboardPath;
+                projects.map((proj, idx) => {
+                  const pid = extractId(proj?._id ?? proj?.id);
+                  const isExpanded = !!expandedProjects[pid];
+                  const isActiveProject =
+                    (pid && pathname.startsWith(`/admin/projects/${pid}`)) ||
+                    (projectId && String(projectId) === String(pid));
 
-                  const subSections = dashboardPath
-                    ? [
-                        {
-                          key: "tasks",
-                          label: "Tasks",
-                          path: `${dashboardPath}/tasks`,
-                          icon: ListChecks,
-                        },
-                        {
-                          key: "analytics",
-                          label: "Analytics",
-                          path: `${dashboardPath}/analytics`,
-                          icon: BarChart3,
-                        },
-                        {
-                          key: "calendar",
-                          label: "Calendar",
-                          path: `${dashboardPath}/calendar`,
-                          icon: Calendar,
-                        },
-                        {
-                          key: "settings",
-                          label: "Settings",
-                          path: `${dashboardPath}/settings`,
-                          icon: SlidersHorizontal,
-                        },
-                      ]
-                    : [];
+                  const subLinks = [
+                    {
+                      label: "Tasks",
+                      path: `/admin/projects/${pid}/tasks`,
+                      icon: ListChecks,
+                    },
+                    {
+                      label: "Analytics",
+                      path: `/admin/projects/${pid}/analytics`,
+                      icon: BarChart3,
+                    },
+                    {
+                      label: "Calendar",
+                      path: `/admin/projects/${pid}/calendar`,
+                      icon: Calendar,
+                    },
+                    {
+                      label: "Settings",
+                      path: `/admin/projects/${pid}/settings`,
+                      icon: SlidersHorizontal,
+                    },
+                  ];
 
                   return (
-                    <div key={projectKey} className="space-y-0.5">
+                    <div key={pid || `proj-${idx}`} className="space-y-0.5">
                       <div
-                        className={`flex items-center gap-1 rounded-lg transition-colors ${
-                          isDashboardActive
-                            ? "bg-sky-100/80 text-blue-700"
-                            : "hover:bg-slate-50 text-slate-700"
+                        className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium ${
+                          isActiveProject
+                            ? "bg-slate-100 text-slate-900"
+                            : "text-slate-700 hover:bg-slate-50"
                         }`}
                       >
                         <button
                           type="button"
-                          onClick={(e) => toggleProjectArrow(e, projectKey)}
-                          aria-label={`Toggle ${projectTitle} sections`}
-                          aria-expanded={isExpanded}
-                          disabled={!dashboardPath}
-                          className="p-1.5 rounded-md text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 shrink-0 disabled:opacity-40"
+                          onClick={() => toggleProjectExpand(pid)}
+                          className="p-0.5 text-slate-400 hover:text-slate-700"
+                          aria-label={`Toggle ${proj.ProjectName || "project"}`}
                         >
                           {isExpanded ? (
                             <ChevronDown className="w-3.5 h-3.5" />
@@ -535,45 +465,42 @@ const Sidebar = ({
                             <ChevronRight className="w-3.5 h-3.5" />
                           )}
                         </button>
-
-                        <button
-                          type="button"
-                          disabled={!dashboardPath}
-                          onClick={() => {
-                            if (!dashboardPath) return;
-                            navigate(dashboardPath);
-                            setMobileOpen(false);
-                          }}
-                          className="flex-1 min-w-0 flex items-center gap-2 py-1.5 pr-2 text-left text-xs font-medium disabled:cursor-default"
+                        <Link
+                          to={`/admin/projects/${pid}`}
+                          onClick={() => setMobileOpen(false)}
+                          className="flex items-center gap-2 min-w-0 flex-1"
                         >
                           <span
                             className={`w-2 h-2 rounded-full shrink-0 ${getProjectStatusDot(
-                              projectStatus
+                              proj.Status ?? proj.status
                             )}`}
                           />
-                          <span className="truncate">{projectTitle}</span>
-                        </button>
+                          <span className="truncate">
+                            {proj.ProjectName ?? proj.name ?? "Project"}
+                          </span>
+                        </Link>
                       </div>
 
-                      {isExpanded && subSections.length > 0 && (
-                        <div className="pl-7 pr-1 space-y-0.5">
-                          {subSections.map((sec) => {
-                            const SecIcon = sec.icon;
-                            const isSecActive = pathname === sec.path;
+                      {isExpanded && pid && (
+                        <div className="ml-7 space-y-0.5">
+                          {subLinks.map((sub) => {
+                            const SubIcon = sub.icon;
                             return (
-                              <Link
-                                key={sec.key}
-                                to={sec.path}
+                              <NavLink
+                                key={sub.path}
+                                to={sub.path}
                                 onClick={() => setMobileOpen(false)}
-                                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
-                                  isSecActive
-                                    ? "bg-sky-100 text-blue-700 font-medium"
-                                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                                }`}
+                                className={({ isActive }) =>
+                                  `flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs ${
+                                    isActive
+                                      ? "bg-blue-50 text-blue-700 font-medium"
+                                      : "text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                                  }`
+                                }
                               >
-                                <SecIcon className="w-3.5 h-3.5 shrink-0" />
-                                <span className="truncate">{sec.label}</span>
-                              </Link>
+                                <SubIcon className="w-3.5 h-3.5 shrink-0" />
+                                <span>{sub.label}</span>
+                              </NavLink>
                             );
                           })}
                         </div>
@@ -585,52 +512,44 @@ const Sidebar = ({
             </div>
           )}
         </div>
-      </nav>
+      </div>
     </div>
   );
 
   return (
     <>
-      {/* Mobile Top Bar */}
-      <div className="lg:hidden sticky top-0 z-30 h-14 bg-white border-b border-slate-200 px-4 flex items-center justify-between">
-        <button
-          type="button"
-          onClick={() => setMobileOpen(true)}
-          aria-label="Open sidebar"
-          className="p-2 -ml-2 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-        >
-          <Menu className="w-5 h-5" />
-        </button>
+      {/* Mobile trigger */}
+      <button
+        type="button"
+        onClick={() => setMobileOpen(true)}
+        className="lg:hidden fixed top-3.5 left-4 z-40 p-2 rounded-lg bg-white border border-slate-200 text-slate-700 shadow-sm"
+        aria-label="Open menu"
+      >
+        <Menu className="w-4 h-4" />
+      </button>
 
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-full bg-emerald-500 flex items-center justify-center text-white font-bold text-xs shrink-0">
-            {workspaceInitial}
-          </div>
-          <span className="text-sm font-semibold text-slate-900 truncate">
-            {workspaceName}
-          </span>
-        </div>
+      {/* Desktop fixed sidebar */}
+      <aside className="hidden lg:block fixed top-0 left-0 bottom-0 w-64 z-30">
+        {sidebarBody}
+      </aside>
 
-        <div className="w-9" aria-hidden="true" />
-      </div>
-
-      {/* Mobile Slide-Over Drawer */}
+      {/* Mobile drawer */}
       {mobileOpen && (
-        <div className="lg:hidden fixed inset-0 z-50 flex">
+        <div
+          className="lg:hidden fixed inset-0 z-50 flex"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sidebar navigation"
+        >
           <div
             className="fixed inset-0 bg-slate-900/40"
             onClick={() => setMobileOpen(false)}
-            aria-hidden="true"
           />
-          <aside className="relative z-10 h-full max-w-[80vw]">
-            {sidebarContent}
+          <aside className="relative w-64 max-w-[80vw] h-full bg-white z-10 shadow-xl">
+            {sidebarBody}
           </aside>
         </div>
       )}
-
-      <aside className="hidden lg:block sticky top-0 h-screen shrink-0">
-        {sidebarContent}
-      </aside>
     </>
   );
 };

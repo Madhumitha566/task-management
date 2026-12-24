@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Search,
   Moon,
+  Sun,
   Plus,
   FolderOpen,
   CheckCircle2,
@@ -14,8 +15,12 @@ import {
 } from "lucide-react";
 import NewProjectForm from "./NewProjectForm";
 
+
 const RAW_API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
-const API_URL = RAW_API_URL.replace(/\/+$/, "");
+const API_URL = RAW_API_URL
+  .replace(/\/+$/, "")
+  .replace(/\/api\/auth$/, "")
+  .replace(/\/api$/, "");
 
 const parseJsonResponse = async (res, url) => {
   const raw = await res.text();
@@ -26,6 +31,34 @@ const parseJsonResponse = async (res, url) => {
     throw new Error(
       `Expected JSON from ${url} (status ${res.status}), got: ${raw.slice(0, 120)}`
     );
+  }
+};
+
+const cleanToken = (raw) => {
+  if (!raw) return "";
+  const trimmed = String(raw).trim().replace(/^"+|"+$/g, "");
+  if (!trimmed || trimmed === "undefined" || trimmed === "null") return "";
+  return trimmed.startsWith("Bearer ") ? trimmed.slice(7).trim() : trimmed;
+};
+
+const getAuthToken = () => {
+  const candidates = [
+    localStorage.getItem("token"),
+    localStorage.getItem("accessToken"),
+    sessionStorage.getItem("token"),
+    sessionStorage.getItem("accessToken"),
+  ];
+  for (const raw of candidates) {
+    const token = cleanToken(raw);
+    if (token) return token;
+  }
+  return "";
+};
+
+const clearAuthStorage = () => {
+  for (const key of ["token", "accessToken", "user"]) {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
   }
 };
 
@@ -156,13 +189,17 @@ const DashboardAdmin = ({
 }) => {
   const navigate = useNavigate();
   const toastTimerRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const loggingOutRef = useRef(false);
 
   const [adminName, setAdminName] = useState(
     () => extractUserName(userName) || getStoredUserName() || "Admin"
   );
+  const [darkMode, setDarkMode] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [projects, setProjects] = useState([]);
   const [tasks, setTasks] = useState([]);
+  const [hasStatsPayload, setHasStatsPayload] = useState(false);
   const [taskStats, setTaskStats] = useState({
     counts: { total: 0, inProgress: 0, overdue: 0, done: 0 },
     tasksDetails: [],
@@ -170,22 +207,24 @@ const DashboardAdmin = ({
     overdueTasks: [],
   });
   const [assignees, setAssignees] = useState({ managers: [], members: [] });
+  const [isLoading, setIsLoading] = useState(true);
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [toast, setToast] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
 
   useEffect(() => {
-    const propName = extractUserName(userName);
-    if (propName) {
-      setAdminName(propName);
-    }
-  }, [userName]);
-
-  useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    const propName = extractUserName(userName);
+    if (propName) setAdminName(propName);
+  }, [userName]);
 
   const managers = useMemo(() => {
     const source =
@@ -213,30 +252,54 @@ const DashboardAdmin = ({
     [members]
   );
 
-const handleLogout = async () => {
+const handleLogout = useCallback(async () => {
   try {
     await onLogout?.();
   } finally {
-    localStorage.removeItem("token");
-    localStorage.removeItem("user");
-    sessionStorage.clear();
+    for (const key of ["token", "accessToken", "user"]) {
+      localStorage.removeItem(key);
+      sessionStorage.removeItem(key);
+    }
     navigate("/login", { replace: true });
+    window.setTimeout(() => {
+      if (window.location.pathname !== "/login") {
+        window.location.replace("/login");
+      }
+    }, 50);
   }
-};
+}, [navigate, onLogout]);
+
   useEffect(() => {
-    const token =
-      localStorage.getItem("token") || sessionStorage.getItem("token");
-    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const token = getAuthToken();
+    if (!token) {
+      setIsLoading(false);
+      setErrorBanner("Authentication token missing. Please log in again.");
+      return;
+    }
+
+    const headers = { Authorization: `Bearer ${token}` };
     const controller = new AbortController();
+
+    const handleUnauthorized = () => {
+      clearAuthStorage();
+      if (!controller.signal.aborted && isMountedRef.current) {
+        setErrorBanner("Session expired. Please log in again.");
+        setIsLoading(false);
+      }
+    };
 
     const fetchCurrentUser = async () => {
       const url = `${API_URL}/api/auth/me`;
       try {
         const res = await fetch(url, {
           headers,
-          credentials: "include",
+          credentials: "same-origin",
           signal: controller.signal,
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         if (!res.ok) return;
         const data = await parseJsonResponse(res, url);
         if (controller.signal.aborted) return;
@@ -249,7 +312,7 @@ const handleLogout = async () => {
           }
         }
       } catch {
-        // Keep prop/storage/Admin fallback if /me isn't available
+        // Keep fallback name
       }
     };
 
@@ -257,7 +320,12 @@ const handleLogout = async () => {
       const url = `${API_URL}/api/projects`;
       try {
         const res = await fetch(url, { headers, signal: controller.signal });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = await parseJsonResponse(res, url);
+        if (controller.signal.aborted) return;
         if (!res.ok) {
           throw new Error(
             data.message || `Failed to load projects (${res.status})`
@@ -270,6 +338,8 @@ const handleLogout = async () => {
         if (err?.name !== "AbortError") {
           setErrorBanner(err?.message || "Could not load projects.");
         }
+      } finally {
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     };
 
@@ -277,17 +347,17 @@ const handleLogout = async () => {
       const url = `${API_URL}/api/tasks`;
       try {
         const res = await fetch(url, { headers, signal: controller.signal });
-        const data = await parseJsonResponse(res, url);
-        if (!res.ok) {
-          if (res.status === 400 || res.status === 401 || res.status === 403) {
-            setErrorBanner(data.message || `Tasks request failed (${res.status})`);
-          }
+        if (res.status === 401) {
+          handleUnauthorized();
           return;
         }
+        if (!res.ok) return;
+        const data = await parseJsonResponse(res, url);
+        if (controller.signal.aborted) return;
         const list = Array.isArray(data) ? data : data.tasks || [];
         setTasks(list);
       } catch {
-        // Ignore aborted/network task errors
+        // Ignore aborted/network errors
       }
     };
 
@@ -295,16 +365,14 @@ const handleLogout = async () => {
       const url = `${API_URL}/api/tasks/stats`;
       try {
         const res = await fetch(url, { headers, signal: controller.signal });
-        const data = await parseJsonResponse(res, url);
-        if (!res.ok) {
-          if (res.status === 400 || res.status === 401 || res.status === 403) {
-            setErrorBanner(
-              data.message || `Task stats request failed (${res.status})`
-            );
-          }
+        if (res.status === 401) {
+          handleUnauthorized();
           return;
         }
+        if (!res.ok) return;
+        const data = await parseJsonResponse(res, url);
         if (controller.signal.aborted) return;
+        setHasStatsPayload(true);
         setTaskStats({
           counts: data.counts || { total: 0, inProgress: 0, overdue: 0, done: 0 },
           tasksDetails: data.tasksDetails || [],
@@ -312,7 +380,7 @@ const handleLogout = async () => {
           overdueTasks: data.overdueTasks || [],
         });
       } catch {
-        // Ignore aborted/network stats errors
+        // Ignore aborted/network errors
       }
     };
 
@@ -322,20 +390,23 @@ const handleLogout = async () => {
         const res = await fetch(url, { headers, signal: controller.signal });
         if (!res.ok) return;
         const data = await parseJsonResponse(res, url);
+        if (controller.signal.aborted) return;
         setAssignees({
           managers: filterByRole(data.managers, "manager"),
           members: filterByRole(data.members, "member"),
         });
       } catch {
-        // Fallback to default options inside NewProjectForm
+        // Fallback to form defaults
       }
     };
 
-    fetchCurrentUser();
-    fetchProjects();
-    fetchTasks();
-    fetchTaskStats();
-    fetchAssignees();
+    Promise.allSettled([
+      fetchCurrentUser(),
+      fetchProjects(),
+      fetchTasks(),
+      fetchTaskStats(),
+      fetchAssignees(),
+    ]);
 
     return () => controller.abort();
   }, []);
@@ -355,15 +426,17 @@ const handleLogout = async () => {
       throw new Error("Project Lead must be a user with the manager role.");
     }
 
-    const url = `${API_URL}/api/projects`;
-    const token =
-      localStorage.getItem("token") || sessionStorage.getItem("token");
+    const token = getAuthToken();
+    if (!token) {
+      throw new Error("Authentication token missing. Please log in again.");
+    }
 
+    const url = `${API_URL}/api/projects`;
     const res = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(body),
     });
@@ -374,18 +447,24 @@ const handleLogout = async () => {
         ? data.errors.map((e) => e.msg || e.message || e).join(", ")
         : "";
       throw new Error(
-        details ||
-          data.message ||
-          `Failed to create project (${res.status})`
+        details || data.message || `Failed to create project (${res.status})`
       );
     }
 
     const created = data.project || data;
-    setProjects((prev) => [created, ...prev]);
+    const createdId = extractId(created._id ?? created.id);
+    setProjects((prev) => {
+      const deduped = createdId
+        ? prev.filter((p) => extractId(p._id ?? p.id) !== createdId)
+        : prev;
+      return [created, ...deduped];
+    });
     setErrorBanner("");
     setToast(`Project "${created.ProjectName || body.ProjectName}" created.`);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(""), 3500);
+    toastTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setToast("");
+    }, 3500);
     return created;
   };
 
@@ -411,48 +490,44 @@ const handleLogout = async () => {
   }, [taskStats.overdueTasks, tasksDetails]);
 
   const completedTasksCount = useMemo(() => {
-    if (
-      typeof taskStats.counts?.done === "number" &&
-      taskStats.tasksDetails.length > 0
-    ) {
+    if (hasStatsPayload && typeof taskStats.counts?.done === "number") {
       return taskStats.counts.done;
     }
     return tasksDetails.filter(
       (t) => normalizeTaskStatus(t?.Status ?? t?.status) === "done"
     ).length;
-  }, [taskStats.counts?.done, taskStats.tasksDetails.length, tasksDetails]);
+  }, [hasStatsPayload, taskStats.counts?.done, tasksDetails]);
 
-  const totalTasksCount =
-    taskStats.tasksDetails.length > 0
-      ? taskStats.counts?.total ?? tasksDetails.length
-      : tasksDetails.length;
+  const totalTasksCount = hasStatsPayload
+    ? taskStats.counts?.total ?? tasksDetails.length
+    : tasksDetails.length;
 
-  const inProgressCount =
-    taskStats.tasksDetails.length > 0
-      ? taskStats.counts?.inProgress ?? inProgressTasks.length
-      : inProgressTasks.length;
+  const inProgressCount = hasStatsPayload
+    ? taskStats.counts?.inProgress ?? inProgressTasks.length
+    : inProgressTasks.length;
 
-  const overdueCount =
-    taskStats.tasksDetails.length > 0
-      ? taskStats.counts?.overdue ?? overdueTasks.length
-      : overdueTasks.length;
+  const overdueCount = hasStatsPayload
+    ? taskStats.counts?.overdue ?? overdueTasks.length
+    : overdueTasks.length;
 
   const totalProjects = projects.length;
 
-  const filteredProjects = projects.filter((p) => {
+  const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    const title = p.ProjectName ?? p.name ?? "";
-    const desc = p.Description ?? p.description ?? "";
-    const lead = p.ProjectLead ?? "";
-    const team = normalizeEmailArray(p.TeamMember ?? p.TeamMembers).join(" ");
-    return (
-      title.toLowerCase().includes(q) ||
-      desc.toLowerCase().includes(q) ||
-      lead.toLowerCase().includes(q) ||
-      team.includes(q)
-    );
-  });
+    if (!q) return projects;
+    return projects.filter((p) => {
+      const title = p.ProjectName ?? p.name ?? "";
+      const desc = p.Description ?? p.description ?? "";
+      const lead = p.ProjectLead ?? "";
+      const team = normalizeEmailArray(p.TeamMember ?? p.TeamMembers).join(" ");
+      return (
+        title.toLowerCase().includes(q) ||
+        desc.toLowerCase().includes(q) ||
+        lead.toLowerCase().includes(q) ||
+        team.includes(q)
+      );
+    });
+  }, [projects, searchQuery]);
 
   const stats = [
     {
@@ -519,9 +594,18 @@ const handleLogout = async () => {
     },
   ];
 
+  const shellCls = darkMode
+    ? "bg-slate-950 text-slate-100"
+    : "bg-slate-50/60 text-slate-900";
+  const surfaceCls = darkMode
+    ? "bg-slate-900 border-slate-800"
+    : "bg-white border-slate-200";
+
   return (
-    <div className="flex-1 min-h-screen bg-slate-50/60 flex flex-col">
-      <header className="fixed top-0 left-0 right-0 lg:left-64 z-30 h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-4">
+    <div className={`flex-1 min-h-screen ${shellCls} flex flex-col`}>
+      <header
+        className={`fixed top-0 left-0 right-0 lg:left-64 z-30 h-16 border-b px-6 flex items-center justify-between gap-4 ${surfaceCls}`}
+      >
         <div className="relative w-full max-w-md">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
@@ -529,27 +613,21 @@ const handleLogout = async () => {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search projects, tasks..."
-            className="w-full pl-9 pr-4 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
+            className="w-full pl-9 pr-4 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all"
           />
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            aria-label="Toggle theme"
-            className="w-9 h-9 rounded-lg border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-50 transition-colors"
-          >
-            <Moon className="w-4 h-4" />
-          </button>
 
           <button
             type="button"
             onClick={handleLogout}
+            disabled={loggingOut}
             aria-label="Logout"
-            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100 text-xs font-medium transition-colors"
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100 disabled:opacity-60 text-xs font-medium transition-colors"
           >
             <LogOut className="w-4 h-4" />
-            <span>Logout</span>
+            <span>{loggingOut ? "Signing out..." : "Logout"}</span>
           </button>
         </div>
       </header>
@@ -570,9 +648,7 @@ const handleLogout = async () => {
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-              <h1 className="text-2xl font-bold text-slate-900">
-                Welcome back, {adminName}
-              </h1>
+              <h1 className="text-2xl font-bold">Welcome back, {adminName}</h1>
               <p className="text-sm text-slate-500 mt-1">
                 Admin overview across all projects and tasks
               </p>
@@ -593,15 +669,13 @@ const handleLogout = async () => {
               return (
                 <div
                   key={stat.label}
-                  className="bg-white border border-slate-200 rounded-xl p-5 flex items-start justify-between"
+                  className={`border rounded-xl p-5 flex items-start justify-between ${surfaceCls}`}
                 >
                   <div>
                     <p className="text-xs font-medium text-slate-500">
                       {stat.label}
                     </p>
-                    <p className="text-2xl font-bold text-slate-900 mt-1">
-                      {stat.value}
-                    </p>
+                    <p className="text-2xl font-bold mt-1">{stat.value}</p>
                     <p className="text-xs text-slate-400 mt-2">{stat.subtext}</p>
                   </div>
                   <div className={`${stat.iconBg} p-2.5 rounded-lg`}>
@@ -614,22 +688,29 @@ const handleLogout = async () => {
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2 space-y-6">
-              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className={`border rounded-xl overflow-hidden ${surfaceCls}`}>
                 <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-                  <h2 className="text-base font-semibold text-slate-900">
-                    Project Overview
-                  </h2>
+                  <h2 className="text-base font-semibold">Project Overview</h2>
                   <button
                     type="button"
                     onClick={() => navigate("/admin/projects")}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900"
                   >
                     View all
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
 
-                {filteredProjects.length === 0 ? (
+                {isLoading ? (
+                  <div className="p-6 space-y-3">
+                    {[0, 1, 2].map((i) => (
+                      <div
+                        key={i}
+                        className="h-14 animate-pulse rounded-lg bg-slate-100"
+                      />
+                    ))}
+                  </div>
+                ) : filteredProjects.length === 0 ? (
                   <div className="py-16 px-6 flex flex-col items-center justify-center text-center">
                     <div className="w-16 h-16 rounded-full bg-slate-100 flex items-center justify-center mb-4">
                       <FolderOpen className="w-7 h-7 text-slate-400" />
@@ -656,16 +737,25 @@ const handleLogout = async () => {
                       const team = normalizeEmailArray(
                         project.TeamMember ?? project.TeamMembers
                       );
+                      const openProject = () => {
+                        if (projectId) navigate(`/admin/projects/${projectId}`);
+                      };
                       return (
                         <div
                           key={projectId || idx}
-                          onClick={() =>
-                            projectId && navigate(`/admin/projects/${projectId}`)
-                          }
+                          role={projectId ? "button" : undefined}
+                          tabIndex={projectId ? 0 : undefined}
+                          onClick={openProject}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              openProject();
+                            }
+                          }}
                           className="px-6 py-4 flex items-center justify-between gap-4 hover:bg-slate-50/70 cursor-pointer"
                         >
                           <div className="min-w-0">
-                            <p className="text-sm font-semibold text-slate-900 truncate">
+                            <p className="text-sm font-semibold truncate">
                               {title}
                             </p>
                             <p className="text-xs text-slate-500 truncate mt-0.5">
@@ -691,11 +781,9 @@ const handleLogout = async () => {
                 )}
               </div>
 
-              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className={`border rounded-xl overflow-hidden ${surfaceCls}`}>
                 <div className="px-6 py-4 border-b border-slate-100">
-                  <h2 className="text-base font-semibold text-slate-900">
-                    Recent Activity
-                  </h2>
+                  <h2 className="text-base font-semibold">Recent Activity</h2>
                 </div>
                 {tasksDetails.length === 0 ? (
                   <div className="p-6 text-center text-sm text-slate-400">
@@ -708,7 +796,7 @@ const handleLogout = async () => {
                         key={extractId(task._id ?? task.id) || idx}
                         className="px-6 py-3 flex items-center justify-between gap-4 text-sm"
                       >
-                        <span className="font-medium text-slate-800 truncate">
+                        <span className="font-medium truncate">
                           {task.TaskTitle ?? task.title ?? "Untitled Task"}
                         </span>
                         <span className="text-xs text-slate-500 capitalize shrink-0">
@@ -730,14 +818,12 @@ const handleLogout = async () => {
                 return (
                   <div
                     key={widget.title}
-                    className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+                    className={`border rounded-xl overflow-hidden ${surfaceCls}`}
                   >
                     <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <Icon className="w-4 h-4 text-slate-500" />
-                        <h3 className="text-sm font-semibold text-slate-900">
-                          {widget.title}
-                        </h3>
+                        <h3 className="text-sm font-semibold">{widget.title}</h3>
                       </div>
                       <span
                         className={`text-xs font-semibold px-2 py-0.5 rounded-md ${widget.badgeBg} ${widget.badgeText}`}
@@ -755,16 +841,26 @@ const handleLogout = async () => {
                           const projectId = extractId(
                             task?.ProjectId ?? task?.projectId
                           );
+                          const openTask = () => {
+                            if (projectId) {
+                              navigate(`/admin/projects/${projectId}/tasks`);
+                            }
+                          };
                           return (
                             <li
                               key={extractId(task?._id ?? task?.id) || idx}
-                              onClick={() =>
-                                projectId &&
-                                navigate(`/admin/projects/${projectId}/tasks`)
-                              }
+                              role={projectId ? "button" : undefined}
+                              tabIndex={projectId ? 0 : undefined}
+                              onClick={openTask}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  openTask();
+                                }
+                              }}
                               className="px-5 py-3 flex items-center justify-between gap-3 text-xs hover:bg-slate-50 cursor-pointer"
                             >
-                              <span className="font-medium text-slate-800 truncate">
+                              <span className="font-medium truncate">
                                 {task?.TaskTitle ??
                                   task?.title ??
                                   "Untitled Task"}

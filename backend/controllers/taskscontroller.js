@@ -332,7 +332,7 @@ export const getTaskHistory = async (req, res, next) => {
       if (!isValidId(projectId)) {
         return res.status(400).json({ message: "Invalid projectId" });
       }
-      filter.projectId = projectId;
+      filter.projectId = new mongoose.Types.ObjectId(projectId);
     }
     const history = await Tasks.find(filter).sort({ createdAt: -1 }).limit(30);
     return res.json({ history });
@@ -401,3 +401,35 @@ export const getTaskStats = async (req, res, next) => {
     next(err);
   }
 };
+
+export const getmytask= async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const email = (req.user.email || "").toLowerCase();
+
+    // Optional: include tasks inside projects led by this manager
+    const managedProjects = await Project.find({
+      $or: [{ ProjectLead: userId }, { managerId: userId }, { managers: userId }],
+    }).select("_id");
+    const managedProjectIds = managedProjects.map((p) => p._id);
+
+    const taskFilter =
+      req.user.role === "admin"
+        ? {}
+        : {
+            $or: [
+              { assignedTo: userId },
+              { assigneeId: userId },
+              ...(email ? [{ assignee: email }, { Assignee: email }] : []),
+              ...(managedProjectIds.length
+                ? [{ ProjectId: { $in: managedProjectIds } }, { projectId: { $in: managedProjectIds } }]
+                : []),
+            ],
+          };
+
+    const tasks = await Task.find(taskFilter).sort({ createdAt: -1 });
+    return res.json({ tasks });
+  } catch (err) {
+    return res.status(500).json({ message: "Failed to load assigned tasks" });
+  }
+}

@@ -1,23 +1,20 @@
-/* import { Outlet } from "react-router-dom";
-import Sidebar from "../Admin/Sidebar";
-
-const Admin = () => {
-  return (
-    <div className="flex flex-col lg:flex-row min-h-screen bg-slate-50">
-      <Sidebar />
-      <div className="flex-1 min-w-0">
-        <Outlet />
-      </div>
-    </div>
-  );
-};
-
-export default Admin; */
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Outlet, useNavigate } from "react-router-dom";
 import Sidebar from "../Admin/Sidebar";
-import { useAuth } from "../context/Authcontext";
-import { API_URL, fetchProjectTasks, getAuthHeaders, parseJson } from "../hooks/projectApi.js";
+import { useAuth } from "../context/Authcontext.jsx";
+import {
+  API_URL,
+  fetchProjectTasks,
+  getAuthHeaders,
+  parseJson,
+} from "../hooks/projectApi.js";
+
+const sanitizeToken = (raw) => {
+  if (!raw) return "";
+  const trimmed = String(raw).trim().replace(/^"+|"+$/g, "");
+  if (!trimmed || trimmed === "undefined" || trimmed === "null") return "";
+  return trimmed.startsWith("Bearer ") ? trimmed.slice(7).trim() : trimmed;
+};
 
 const Admin = () => {
   const navigate = useNavigate();
@@ -25,17 +22,47 @@ const Admin = () => {
 
   const [projects, setProjects] = useState([]);
   const [taskCount, setTaskCount] = useState(0);
+  const loggingOutRef = useRef(false);
+
+  const activeToken = useMemo(() => sanitizeToken(token), [token]);
+
+  const handleLogout = useCallback(() => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+
+    logout();
+    navigate("/login", { replace: true });
+
+    queueMicrotask(() => {
+      loggingOutRef.current = false;
+    });
+  }, [logout, navigate]);
 
   useEffect(() => {
-    if (loading || !token) return;
+    if (loading || !activeToken) return;
 
     let active = true;
-    const headers = getAuthHeaders();
+    const controller = new AbortController();
+    const baseHeaders = getAuthHeaders?.() || {};
+    const headers = {
+      ...baseHeaders,
+      Authorization: `Bearer ${activeToken}`,
+    };
 
     (async () => {
       try {
         const projUrl = `${API_URL}/api/projects`;
-        const projRes = await fetch(projUrl, { headers });
+        const projRes = await fetch(projUrl, {
+          headers,
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+
+        if (projRes.status === 401) {
+          if (active) handleLogout();
+          return;
+        }
+
         if (!projRes.ok) return;
 
         const projData = await parseJson(projRes, projUrl);
@@ -50,7 +77,14 @@ const Admin = () => {
         }
 
         const taskLists = await Promise.all(
-          list.map((p) => fetchProjectTasks(p._id || p.id).catch(() => []))
+          list.map((p) =>
+            fetchProjectTasks(p._id || p.id, { token: activeToken }).catch(
+              (err) => {
+                if (err?.status === 401 && active) handleLogout();
+                return [];
+              }
+            )
+          )
         );
         if (!active) return;
 
@@ -59,25 +93,23 @@ const Admin = () => {
           return assignee === email;
         });
         setTaskCount(assigned.length);
-      } catch {
-        // Keep current list on transient network error
+      } catch (err) {
+        if (err?.name !== "AbortError") {
+          // Keep current list on transient network error
+        }
       }
     })();
 
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [loading, token, user?.email]);
+  }, [loading, activeToken, user?.email, handleLogout]);
 
   const workspaceName = useMemo(
     () => user?.workspace || "Spotify Inc",
     [user?.workspace]
   );
-
-  const handleLogout = () => {
-    logout();
-    navigate("/login", { replace: true });
-  };
 
   if (loading) {
     return (
@@ -87,12 +119,12 @@ const Admin = () => {
     );
   }
 
-  if (!token) {
+  if (!activeToken) {
     return <Navigate to="/login" replace />;
   }
 
   return (
-    <div className="flex flex-col lg:flex-row min-h-screen bg-slate-50">
+    <div className="min-h-screen w-full overflow-x-hidden bg-slate-50">
       <Sidebar
         workspaceName={workspaceName}
         taskCount={taskCount}
@@ -100,7 +132,7 @@ const Admin = () => {
         user={user}
         onLogout={handleLogout}
       />
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="lg:pl-64 min-w-0 flex-1 flex flex-col min-h-screen">
         <Outlet
           context={{
             user,
